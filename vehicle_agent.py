@@ -128,6 +128,13 @@ KEYFRAME_EVERY_S = float(env("KEYFRAME_EVERY_S", default="2"))
 # that died unexpectedly is retried; a stop stays stopped.
 RECONNECT_MAX_TRIES = int(env("RECONNECT_MAX_TRIES", default="6"))
 RECONNECT_BASE_S = float(env("RECONNECT_BASE_S", default="2"))
+# How the agent judges the uplink. WebRTC keeps a connection marked "connected"
+# for about 25 s after packets stop, so its state cannot tell us the link is
+# down. The bytes-sent counter can: when it stops moving, nothing is leaving
+# the vehicle, whatever the state says.
+LINK_POLL_S = float(env("LINK_POLL_S", default="2"))
+LINK_STALL_S = float(env("LINK_STALL_S", default="5"))   # report it
+LINK_LOST_S = float(env("LINK_LOST_S", default="15"))    # tear down and reconnect
 # Publishing but no frame for this long means the camera has stopped. The
 # WebRTC session stays up and healthy, so nothing else notices — the viewer
 # would just see a frozen picture.
@@ -297,6 +304,58 @@ def build_pipeline_desc(measured_fps: Optional[float] = None) -> str:
 # --------------------------------------------------------------------------
 # one WHIP publish session
 # --------------------------------------------------------------------------
+
+class LinkHealth:
+    """Decides from the bytes sent so far whether video is leaving the vehicle.
+
+    Reports each change once: "stalled", "recovered" or "lost"."""
+
+    def __init__(self, stall_s: float, lost_s: float) -> None:
+        self.stall_s = stall_s
+        self.lost_s = lost_s
+        self.last_bytes: Optional[int] = None
+        self.last_progress: Optional[float] = None
+        self.down = False
+        self.lost = False
+        self.warned = False
+
+    def update(self, bytes_sent: int, now: float) -> Optional[str]:
+        if self.last_bytes is None or bytes_sent > self.last_bytes:
+            self.last_bytes = bytes_sent
+            self.last_progress = now
+            if self.down:
+                self.down = False
+                self.lost = False
+                return "recovered"
+            return None
+        idle = now - self.last_progress
+        if not self.down and idle >= self.stall_s:
+            self.down = True
+            return "stalled"
+        if self.down and not self.lost and idle >= self.lost_s:
+            self.lost = True
+            return "lost"
+        return None
+
+
+def _bytes_sent(reply) -> Optional[int]:
+    """Total bytes sent on outbound media, from a get-stats reply."""
+    if reply is None:
+        return None
+    total = None
+    for i in range(reply.n_fields()):
+        st = reply.get_value(reply.nth_field_name(i))
+        if not hasattr(st, "get_value"):
+            continue
+        kind = st.get_value("type")
+        kind = getattr(kind, "value_nick", None) or str(kind)
+        if "outbound" not in str(kind).lower():
+            continue
+        ok, sent = st.get_uint64("bytes-sent")
+        if ok:
+            total = (total or 0) + sent
+    return total
+
 
 class WhipSession:
     def __init__(self, whip_url: str, token: str, on_dead,
@@ -757,6 +816,11 @@ class Agent:
         self._reprovisioned = False
         self._retries = 0
         self._last_publish: Optional[tuple] = None
+        # True from a lost uplink until the stream is back. While it is set, a
+        # drop is retried without asking the server whether to: the server has
+        # just closed the room, and that answer would send us idle.
+        self._reconnecting = False
+        self._link: Optional[LinkHealth] = None
 
     # -- MQTT --------------------------------------------------------------
 
@@ -816,7 +880,7 @@ class Agent:
         if last == 0.0:
             return True
         stalled = time.monotonic() - last
-        if stalled > FRAME_STALL_S and not self._camera_fault:
+        if stalled > FRAME_STALL_S and not self._camera_fault and not self._link_down():
             self._camera_fault = True
             log.error("no camera frame for %.0fs — reporting ERR-001", stalled)
             detail = f"no frame on {ZED_TOPIC} for {stalled:.0f}s"
@@ -900,6 +964,8 @@ class Agent:
                       "STREAM_API_URL and PROVISION_TOKEN so this vehicle can "
                       "fetch its own.")
             self._starting = False
+            if self._reconnecting:
+                GLib.idle_add(once(self._schedule_retry))
             return False
         self._starting = True
         with self._lock:
@@ -925,6 +991,8 @@ class Agent:
                 log.exception("failed to start session: %s", exc)
                 self.session = None
                 self._starting = False
+            else:
+                self._start_link_watch()
         return False
 
     def disable(self) -> bool:
@@ -933,6 +1001,8 @@ class Agent:
             # below is not mistaken for a dropped uplink and retried.
             self._stopping = True
             self._starting = False
+            self._reconnecting = False
+            self._link = None
             self._reprovisioned = False
             self._retries = 0
             self._last_publish = None
@@ -950,6 +1020,71 @@ class Agent:
         self._retries = 0
         self._starting = False
         self._reprovisioned = False
+        self._reconnecting = False
+
+    # -- link health -------------------------------------------------------
+
+    def _link_down(self) -> bool:
+        return bool(self._link and self._link.down)
+
+    def _start_link_watch(self) -> None:
+        link = LinkHealth(LINK_STALL_S, LINK_LOST_S)
+        self._link = link
+        GLib.timeout_add_seconds(int(LINK_POLL_S), lambda: self._poll_link(link))
+
+    def _poll_link(self, link: LinkHealth) -> bool:
+        if self._link is not link or not self.session:
+            return False
+        webrtc = getattr(self.session, "webrtc", None)
+        if webrtc is None:
+            return True
+        try:
+            promise = Gst.Promise.new_with_change_func(self._on_link_stats, link)
+            webrtc.emit("get-stats", None, promise)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("link stats request failed: %s", exc)
+        return True
+
+    def _on_link_stats(self, promise, link) -> None:
+        try:
+            reply = promise.get_reply()
+        except Exception:  # noqa: BLE001
+            reply = None
+        # Stats arrive on a GStreamer thread. Act on the main loop, where the
+        # rest of the agent runs.
+        GLib.idle_add(once(self._apply_link_stats, link, _bytes_sent(reply)))
+
+    def _apply_link_stats(self, link, sent) -> bool:
+        if self._link is not link:
+            return False
+        if sent is None:
+            if not link.warned:
+                link.warned = True
+                log.warning("link monitor cannot read outbound stats — the uplink "
+                            "is NOT being checked on this unit")
+            return False
+        event = link.update(sent, time.monotonic())
+        if event == "stalled":
+            log.warning("link stalled — no video has left the vehicle for %.0fs",
+                        LINK_STALL_S)
+            threading.Thread(target=self.report_fault,
+                             args=("ERR-003", f"no video sent for {LINK_STALL_S:.0f}s"),
+                             daemon=True).start()
+        elif event == "recovered":
+            log.info("link recovered — video is leaving the vehicle again")
+            threading.Thread(target=self.report_fault, args=("clear",),
+                             daemon=True).start()
+        elif event == "lost":
+            log.error("link lost — no video has left the vehicle for %.0fs; "
+                      "ending this publish and reconnecting", LINK_LOST_S)
+            self._link = None
+            self._reconnecting = True
+            self._retries = 0
+            sess, self.session = self.session, None
+            if sess:
+                sess.stop("link lost")
+                sess.on_dead()
+        return False
 
     def _session_died(self) -> None:
         """The publish ended without being asked to. Retry with a widening gap
@@ -974,6 +1109,9 @@ class Agent:
         # from a lost uplink. Retrying one of those is right; retrying the
         # other re-provisions a fresh ingress and brings back the stream the
         # server just closed, which would defeat the idle timeout entirely.
+        if self._reconnecting:
+            GLib.idle_add(once(self._schedule_retry))
+            return
         threading.Thread(target=self._retry_if_wanted, daemon=True).start()
 
     def _retry_if_wanted(self) -> None:
@@ -1006,6 +1144,7 @@ class Agent:
             log.error("publish failed %d times — giving up until told to start "
                       "again", RECONNECT_MAX_TRIES)
             self._retries = 0
+            self._reconnecting = False
             threading.Thread(target=self.report_fault,
                              args=("ERR-003", "publish lost and could not be "
                                    "re-established"), daemon=True).start()
@@ -1015,6 +1154,10 @@ class Agent:
         log.warning("publish ended unexpectedly — retrying in %.0fs (%d/%d)",
                     delay, self._retries, RECONNECT_MAX_TRIES)
         whip_url, token = target
+        if self._reconnecting:
+            # The endpoint from before the outage is gone — the server removed
+            # its ingress when the publisher dropped — so ask for a new one.
+            whip_url = None
         GLib.timeout_add(int(delay * 1000),
                          once(self.enable, whip_url, token))
 
